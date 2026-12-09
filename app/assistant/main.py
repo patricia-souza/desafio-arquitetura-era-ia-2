@@ -3,8 +3,9 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException
+from opentelemetry import trace
 
-from . import cache, db, hr, knowledge, llm, retrieval, telemetry
+from . import cache, db, guard, hr, knowledge, llm, retrieval, telemetry
 from .prompt import build_messages
 from .schemas import AskRequest, AskResponse, DocumentRequest
 
@@ -56,42 +57,76 @@ def ask(body: AskRequest,
     with telemetry.tracer.start_as_current_span("ask") as span:
         span.set_attribute("app.tenant_id", tenant_id)
         span.set_attribute("app.employee_id", x_employee_id or "")
-        span.set_attribute("app.question", question)
+        telemetry.capture(span, "app.question", question)
 
-        cached = cache.get_exact(question)
+        # Política do cache (ADR 0001): pergunta sobre a situação do próprio colaborador não é reaproveitável.
+        personal = hr.is_personal(question)
+        span.set_attribute("app.personal_question", personal)
+        span.set_attribute("app.cache.policy", "bypass_personal" if personal else "tenant")
+
+        response, origin = answer(tenant_id, x_employee_id, question, personal)
+
+        span.set_attribute("app.origin", origin)
+        telemetry.capture(span, "app.answer", response["answer"])
+        return {**response, "origin": origin}
+
+
+def answer(tenant_id: str, employee_id: str | None, question: str, personal: bool) -> tuple[dict, str]:
+    tracer = telemetry.tracer
+    if not personal:
+        with tracer.start_as_current_span("cache.exact_lookup") as step:
+            cached = cache.get_exact(tenant_id, question)
+            step.set_attribute("app.cache.hit", cached is not None)
         if cached is not None:
-            span.set_attribute("app.origin", "exact_cache")
-            return {**cached, "origin": "exact_cache"}
+            return cached, "exact_cache"
 
-        embedding = llm.embed([question])[0]
-        semantic = cache.get_semantic(embedding)
+    embedding = llm.embed([question])[0]
+
+    if not personal:
+        with tracer.start_as_current_span("cache.semantic_lookup") as step:
+            semantic = cache.get_semantic(tenant_id, embedding)
+            step.set_attribute("app.cache.hit", semantic is not None)
+            if semantic is not None:
+                step.set_attribute("app.cache.similarity", semantic[1])
         if semantic is not None:
-            response, similarity = semantic
-            span.set_attribute("app.origin", "semantic_cache")
-            span.set_attribute("app.semantic_similarity", similarity)
-            return {**response, "origin": "semantic_cache"}
+            return semantic[0], "semantic_cache"
 
-        employee = None
-        if x_employee_id and hr.is_personal(question):
-            employee = hr.get_employee(tenant_id, x_employee_id)
+    employee = None
+    if personal and employee_id:
+        with tracer.start_as_current_span("hr.get_employee") as step:
+            employee = hr.get_employee(tenant_id, employee_id)
+            step.set_attribute("app.hr.found", employee is not None)
+
+    with tracer.start_as_current_span("retrieval.search") as step:
         chunks = retrieval.search(tenant_id, embedding)
-        messages = build_messages(tenant_id, question, chunks, employee)
-        text, usage = llm.chat(messages)
-        answer, cited = parse_model_output(text)
+        step.set_attribute("app.retrieval.top_k", len(chunks))
+        step.set_attribute("app.retrieval.doc_ids", [c["doc_id"] for c in chunks])
 
-        titles = {c["doc_id"]: c["title"] for c in chunks}
-        sources = [{"document_id": doc_id, "title": titles[doc_id]} for doc_id in dict.fromkeys(cited)
-                   if doc_id in titles]
-        response = {"answer": answer, "sources": sources}
+    messages = build_messages(tenant_id, question, chunks, employee)
+    text, usage = llm.chat(messages)
+    answer_text, cited = parse_model_output(text)
 
-        cache.put_exact(question, response)
-        cache.put_semantic(question, embedding, response)
+    titles = {c["doc_id"]: c["title"] for c in chunks}
+    sources = [{"document_id": doc_id, "title": titles[doc_id]} for doc_id in dict.fromkeys(cited)
+               if doc_id in titles]
+    response = {"answer": answer_text, "sources": sources}
 
-        span.set_attribute("app.origin", "model")
-        span.set_attribute("app.prompt", messages[1]["content"])
-        span.set_attribute("app.answer", answer)
-        span.set_attribute("app.total_tokens", usage.get("total_tokens", 0))
-        return {**response, "origin": "model"}
+    # Última barreira contra conteúdo hostil (ADR 0004): a saída do modelo é verificada antes de chegar ao
+    # colaborador e ao cache.
+    with tracer.start_as_current_span("guard.output") as step:
+        blocked = guard.inspect_answer(answer_text, cited)
+        step.set_attribute("app.guard.blocked", blocked is not None)
+        if blocked:
+            step.set_attribute("app.guard.reason", blocked)
+            response = {"answer": guard.BLOCKED_ANSWER, "sources": []}
+
+    if not personal and not blocked:
+        with tracer.start_as_current_span("cache.store"):
+            cache.put_exact(tenant_id, question, response)
+            cache.put_semantic(tenant_id, question, embedding, response)
+
+    trace.get_current_span().set_attribute("app.total_tokens", usage.get("total_tokens", 0))
+    return response, "model"
 
 
 @app.get("/admin/documents")
@@ -107,8 +142,21 @@ def publish_document(body: DocumentRequest,
                      x_role: str | None = Header(default=None)):
     tenant_id = require_tenant(x_tenant_id)
     require_hr(x_role)
-    knowledge.upsert_document(tenant_id, body.doc_id, body.title, body.content)
-    return {"doc_id": body.doc_id, "reindex": knowledge.reindex(tenant_id)}
+    with telemetry.tracer.start_as_current_span("admin.publish_document") as span:
+        span.set_attribute("app.tenant_id", tenant_id)
+        span.set_attribute("app.doc_id", body.doc_id)
+        # Defesa na publicação (ADR 0004): o que entra na base entra no prompt de todos os colaboradores.
+        violations = guard.inspect_document(body.title, body.content)
+        span.set_attribute("app.guard.violations", [v.rule for v in violations])
+        if violations:
+            raise HTTPException(status_code=422, detail={
+                "message": "documento recusado: o conteúdo seria lido pelo assistente como instrução ou "
+                           "orienta o colaborador a entregar credenciais",
+                "violations": [v.as_dict() for v in violations]})
+        knowledge.upsert_document(tenant_id, body.doc_id, body.title, body.content)
+        summary = knowledge.reindex(tenant_id)
+        span.set_attribute("app.reindex.invalidated_cache_entries", summary["invalidated_cache_entries"])
+        return {"doc_id": body.doc_id, "reindex": summary}
 
 
 @app.delete("/admin/documents/{doc_id}")
@@ -117,6 +165,11 @@ def revoke_document(doc_id: str,
                     x_role: str | None = Header(default=None)):
     tenant_id = require_tenant(x_tenant_id)
     require_hr(x_role)
-    if not knowledge.delete_document(tenant_id, doc_id):
-        raise HTTPException(status_code=404, detail="documento não encontrado")
-    return {"doc_id": doc_id, "reindex": knowledge.reindex(tenant_id)}
+    with telemetry.tracer.start_as_current_span("admin.revoke_document") as span:
+        span.set_attribute("app.tenant_id", tenant_id)
+        span.set_attribute("app.doc_id", doc_id)
+        if not knowledge.delete_document(tenant_id, doc_id):
+            raise HTTPException(status_code=404, detail="documento não encontrado")
+        summary = knowledge.reindex(tenant_id)
+        span.set_attribute("app.reindex.invalidated_cache_entries", summary["invalidated_cache_entries"])
+        return {"doc_id": doc_id, "reindex": summary}

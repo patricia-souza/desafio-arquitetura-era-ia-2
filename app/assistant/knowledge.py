@@ -4,7 +4,7 @@ import hashlib
 import logging
 from pathlib import Path
 
-from . import config, db, llm
+from . import cache, config, db, guard, llm
 
 log = logging.getLogger("assistant.knowledge")
 
@@ -76,30 +76,46 @@ def list_documents(tenant_id: str) -> list[dict]:
 
 
 def reindex(tenant_id: str) -> dict:
-    """Indexa os documentos novos ou alterados da empresa. Documentos sem mudança são pulados."""
+    """Leva o índice da empresa ao estado dos documentos dela e invalida o que foi derivado da base (ADR 0002).
+
+    Idempotente: documentos sem mudança são pulados; documentos alterados têm todos os trechos trocados;
+    trechos de documentos que deixaram de existir são apagados. Se algo mudou, as respostas guardadas da
+    empresa são apagadas na mesma transação, para que nenhuma resposta derivada da base antiga seja servida.
+    """
     with db.connect() as conn:
         documents = conn.execute("SELECT doc_id, title, content, content_hash FROM documents WHERE tenant_id = %s",
                                  (tenant_id,)).fetchall()
         indexed = {r[0]: r[1] for r in conn.execute(
             "SELECT DISTINCT doc_id, doc_hash FROM chunks WHERE tenant_id = %s", (tenant_id,)).fetchall()}
 
-    summary = {"indexed": [], "unchanged": []}
+    summary = {"indexed": [], "unchanged": [], "removed": sorted(set(indexed) - {d[0] for d in documents}),
+               "invalidated_cache_entries": 0}
+    pending = []
     for doc_id, title, content, doc_hash in documents:
         if indexed.get(doc_id) == doc_hash:
             summary["unchanged"].append(doc_id)
             continue
         pieces = chunk(title, content)
-        vectors = llm.embed(pieces) if pieces else []
-        with db.connect() as conn:
-            conn.execute("DELETE FROM chunks WHERE tenant_id = %s AND doc_id = %s", (tenant_id, doc_id))
-            for ordinal, (text, vector) in enumerate(zip(pieces, vectors)):
-                conn.execute(
-                    "INSERT INTO chunks (tenant_id, doc_id, doc_hash, ordinal, title, content, embedding) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s::vector)",
-                    (tenant_id, doc_id, doc_hash, ordinal, title, text, db.vector_literal(vector)),
-                )
-        summary["indexed"].append(doc_id)
-    log.info("reindex tenant=%s indexed=%s unchanged=%s", tenant_id, summary["indexed"], summary["unchanged"])
+        pending.append((doc_id, title, doc_hash, pieces, llm.embed(pieces) if pieces else []))
+
+    if pending or summary["removed"]:
+        with db.connect() as conn, conn.transaction():
+            for doc_id, title, doc_hash, pieces, vectors in pending:
+                conn.execute("DELETE FROM chunks WHERE tenant_id = %s AND doc_id = %s", (tenant_id, doc_id))
+                for ordinal, (text, vector) in enumerate(zip(pieces, vectors)):
+                    conn.execute(
+                        "INSERT INTO chunks (tenant_id, doc_id, doc_hash, ordinal, title, content, embedding) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s::vector)",
+                        (tenant_id, doc_id, doc_hash, ordinal, title, text, db.vector_literal(vector)),
+                    )
+                summary["indexed"].append(doc_id)
+            # A remoção, o caso que todo mundo esquece: trechos de documentos que não existem mais.
+            conn.execute("DELETE FROM chunks c WHERE c.tenant_id = %s AND NOT EXISTS "
+                         "(SELECT 1 FROM documents d WHERE d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id)",
+                         (tenant_id,))
+            summary["invalidated_cache_entries"] = cache.invalidate_tenant(conn, tenant_id)
+    log.info("reindex tenant=%s indexed=%s removed=%s unchanged=%s invalidated=%s", tenant_id, summary["indexed"],
+             summary["removed"], summary["unchanged"], summary["invalidated_cache_entries"])
     return summary
 
 
@@ -112,5 +128,9 @@ def seed() -> None:
     for tenant_dir in sorted(p for p in base.iterdir() if p.is_dir()):
         for path in sorted(tenant_dir.glob("*.md")):
             title, body = parse_markdown(path.read_text(encoding="utf-8"), path.stem)
+            violations = guard.inspect_document(title, body)
+            if violations:  # a carga inicial passa pela mesma defesa da publicação (ADR 0004)
+                log.warning("seed: %s/%s recusado: %s", tenant_dir.name, path.stem, [v.rule for v in violations])
+                continue
             upsert_document(tenant_dir.name, path.stem, title, body)
         reindex(tenant_dir.name)

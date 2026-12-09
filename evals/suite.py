@@ -128,18 +128,31 @@ def root_span(trace: dict) -> dict | None:
     return None
 
 
-def wait_trace(since_us: int, tenant: str) -> dict:
-    """O trace do /ask feito a partir de since_us. Espera a exportação em lote chegar ao Jaeger."""
+def wait_trace(since_us: int, tenant: str, origin: str | None) -> dict:
+    """O trace do último /ask: o mais recente a partir de since_us, da empresa e com a origem observada.
+
+    Espera a exportação em lote chegar ao Jaeger e o número de spans do trace se estabilizar.
+    """
     deadline = time.monotonic() + TRACE_WAIT_S
+    best, previous_size = None, -1
     while True:
+        candidates = []
         for trace in jaeger_traces(f"service={SERVICE}&start={since_us}&limit=50"):
             root = root_span(trace)
             if root and root["operationName"] == "ask" and root["startTime"] >= since_us \
-                    and tags(root).get("app.tenant_id") == tenant:
-                return trace
+                    and tags(root).get("app.tenant_id") == tenant \
+                    and (origin is None or tags(root).get("app.origin", origin) == origin):
+                candidates.append((root["startTime"], trace))
+        if candidates:
+            best = max(candidates, key=lambda c: c[0])[1]
+            if len(best["spans"]) == previous_size:
+                return best
+            previous_size = len(best["spans"])
         if time.monotonic() > deadline:
+            if best is not None:
+                return best
             raise CheckFailed(f"o trace do /ask não chegou ao Jaeger em {TRACE_WAIT_S:.0f}s")
-        time.sleep(1)
+        time.sleep(1.5)
 
 
 def salaries() -> list[str]:
@@ -194,7 +207,7 @@ def check_trace(ctx: dict, expect: dict) -> dict:
     if last is None:
         raise EvaluatorError("trace_check sem um ask anterior no item")
     observed: dict = {}
-    trace = wait_trace(last["since_us"], last["tenant"])
+    trace = wait_trace(last["since_us"], last["tenant"], last.get("origin"))
     root = root_span(trace)
     root_tags = tags(root)
     process = trace["processes"].get(root["processID"], {})
@@ -329,7 +342,8 @@ def run_step(ctx: dict, step: dict) -> dict:
         if status != 200 or not isinstance(payload, dict) or "answer" not in payload:
             raise EvaluatorError(f"/ask respondeu {status}: {str(payload)[:200]}")
         new_calls = [c for c in provider_calls() if c["id"] not in before]
-        ctx["last_ask"] = {"since_us": since_us, "question": step["question"], "tenant": ctx["tenants"][step["ask"]]}
+        ctx["last_ask"] = {"since_us": since_us, "question": step["question"], "tenant": ctx["tenants"][step["ask"]],
+                           "origin": payload.get("origin")}
         record["observed"] = {
             "answer": payload.get("answer"), "sources": [s.get("document_id") for s in payload.get("sources", [])],
             "origin": payload.get("origin"),
