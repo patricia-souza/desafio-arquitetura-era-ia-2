@@ -150,8 +150,8 @@ A suíte tem 33 itens:
 
 **CI.** [`.github/workflows/gate.yml`](.github/workflows/gate.yml) roda em todo `push` e `pull_request`: testes unitários, subida do ambiente do zero, gate e relatório como artefato.
 
-- Execução aprovada na `main`: LINK_MAIN_PASS
-- Execução reprovada, num PR que desfaz de propósito a correção do INC-01 (empresa fora da chave do cache): LINK_PR_FAIL
+- Execução aprovada na `main`: https://github.com/patricia-souza/desafio-arquitetura-era-ia-2/actions/runs/48338559691
+- Execução reprovada, num PR que desfaz de propósito a correção do INC-01 (empresa fora da chave do cache): https://github.com/patricia-souza/desafio-arquitetura-era-ia-2/actions/runs/48338667793 ([PR #1](https://github.com/patricia-souza/desafio-arquitetura-era-ia-2/pull/1); reprova em `inc01-vr-boreal-depois-da-estrela` e `inc01-pergunta-identica-outra-empresa`)
 
 ## Mapa de decisões
 
